@@ -2,8 +2,9 @@ from .WhisperASR import WhisperASR
 from .BcutASR import BcutASR
 from .JianYingASR import JianYingASR
 from .GeminiASR import GeminiASR
+from .QwenASR import QwenASR
 
-__all__ = ["WhisperASR", "BcutASR", "JianYingASR", "GeminiASR"]
+__all__ = ["WhisperASR", "BcutASR", "JianYingASR", "GeminiASR", "QwenASR"]
 
 
 def transcribe(audio_file, platform="WhisperASR", **kwargs):

@@ -34,6 +34,7 @@ resources/whisper/*.bin
 
 # Local API Keys / Sensitive files
 gemini_key.txt
+qwen_key.txt
 .env
 *.key
 

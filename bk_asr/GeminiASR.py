@@ -4,12 +4,18 @@ import logging
 import os
 import re
 import socket
-import unicodedata
 from typing import Dict, List, Optional, Union
 
 import requests
 
-from .ASRData import ASRData, ASRDataSeg
+from .ASRData import (
+    ASRData,
+    ASRDataSeg,
+    aggregate_words_to_segments,
+    clean_subtitle_punctuation,
+    format_word_sequence,
+    is_period_ended,
+)
 from .BaseASR import BaseASR
 
 
@@ -276,189 +282,21 @@ class GeminiASR(BaseASR):
     @staticmethod
     def _format_word_sequence(word_list: List[dict]) -> str:
         """合理拼接词列表，西文单词间补充空格，中文/全角标点紧凑连接"""
-        if not word_list:
-            return ""
-
-        result = []
-        for i, w in enumerate(word_list):
-            cur_text = w["text"].strip()
-            if not cur_text:
-                continue
-            if not result:
-                result.append(cur_text)
-                continue
-
-            prev_text = result[-1]
-            prev_char = prev_text[-1]
-            cur_char = cur_text[0]
-
-            # 若前后均为西文字母/数字，添加空格隔开
-            if prev_char.isascii() and prev_char.isalnum() and cur_char.isascii() and cur_char.isalnum():
-                result.append(" " + cur_text)
-            else:
-                result.append(cur_text)
-
-        return "".join(result).strip()
+        return format_word_sequence(word_list)
 
     @staticmethod
     def _clean_subtitle_punctuation(text: str) -> str:
-        """
-        文本块换行处理后，字幕中除了顿号、括号、数学符号和·，其他标点符号换为空格。
-        保留项：
-        - 顿号：、
-        - 括号：()（）[]【】{}｛｝〔〕〈〉《》«»‹›〖〗
-        - 数学符号：+-*/=<>%^~±×÷≠≤≥≈≡‰°√∑∏∫∞＋－×÷＝＜＞％ 以及数字之间的小数点（如 3.14）
-        - ·（间隔号）：·・•●
-        其他所有标点符号均替换为空格，并合并连续空格及去除首尾空格。
-        """
-        if not text:
-            return ""
-
-        # 1. 保护数字间的点（如 3.14）
-        placeholder = "\uE000"
-        text_protected = re.sub(r'(?<=\d)\.(?=\d)', placeholder, text)
-
-        # 2. 保留标点白名单：顿号、括号、数学符号、·
-        pause_comma = {"、"}
-        brackets = set("()（）[]【】{}｛｝〔〕〈〉《》«»‹›〖〗")
-        math_symbols = set("+-*/=<>%^~±×÷≠≤≥≈≡‰°√∑∏∫∞＋－×÷＝＜＞％")
-        middle_dots = set("·・•●")
-        allowed = pause_comma | brackets | math_symbols | middle_dots
-
-        cleaned_chars = []
-        for ch in text_protected:
-            if ch == placeholder:
-                cleaned_chars.append(".")
-            elif ch.isalnum() or ch.isspace() or ch in allowed:
-                cleaned_chars.append(ch)
-            elif unicodedata.category(ch).startswith("P") or unicodedata.category(ch).startswith("S"):
-                cleaned_chars.append(" ")
-            else:
-                cleaned_chars.append(ch)
-
-        return re.sub(r" +", " ", "".join(cleaned_chars)).strip()
+        """文本块换行处理后，保留顿号、括号、数学符号和·，其余标点换为空格"""
+        return clean_subtitle_punctuation(text)
 
     @staticmethod
     def _is_period_ended(text: str) -> bool:
-        """判断文本是否以句号结尾（。、｡ 或非小数点的 .）"""
-        if not text:
-            return False
-        if text.endswith("。") or text.endswith("｡"):
-            return True
-        if text.endswith(".") and not re.search(r'\d\.\d?$', text):
-            return True
-        return False
-
-    def _split_words_by_period_and_length(self, words: List[dict]) -> List[dict]:
-        """预处理词列表：若单词内部包含句号，在句号处切分；若单词长度超过 max_chars_per_line，按长度切分"""
-        result = []
-        for w in words:
-            text = w["text"]
-            start_ms = w["start_ms"]
-            end_ms = w["end_ms"]
-            duration = max(end_ms - start_ms, 10)
-
-            # 1. 检查内部句号切分（例如 "逻辑。首先" -> "逻辑。" 与 "首先"）
-            parts = []
-            cur_idx = 0
-            for m in re.finditer(r'(?:[。｡]|(?<!\d)\.(?!\d))', text):
-                end_pos = m.end()
-                if end_pos < len(text):
-                    part_str = text[cur_idx:end_pos]
-                    if part_str:
-                        parts.append(part_str)
-                    cur_idx = end_pos
-            if cur_idx < len(text):
-                parts.append(text[cur_idx:])
-
-            if not parts:
-                parts = [text]
-
-            # 计算切分后的时间戳
-            cur_start = start_ms
-            total_len = len(text)
-            for part in parts:
-                part_duration = int(duration * (len(part) / total_len)) if total_len > 0 else 0
-                part_end = cur_start + part_duration
-
-                # 2. 如果单个分块长度仍然 > max_chars_per_line，进行长度切分
-                if len(part) > self.max_chars_per_line:
-                    step = self.max_chars_per_line
-                    p_len = len(part)
-                    p_dur = max(part_end - cur_start, 10)
-                    for i in range(0, p_len, step):
-                        sub_text = part[i : i + step]
-                        sub_start = cur_start + int(p_dur * (i / p_len))
-                        sub_end = cur_start + int(p_dur * (min(i + step, p_len) / p_len))
-                        result.append({
-                            "text": sub_text,
-                            "start_ms": sub_start,
-                            "end_ms": sub_end,
-                        })
-                else:
-                    result.append({
-                        "text": part,
-                        "start_ms": cur_start,
-                        "end_ms": part_end,
-                    })
-                cur_start = part_end
-        return result
+        """判断文本是否以句号结尾"""
+        return is_period_ended(text)
 
     def _aggregate_words_to_segments(self, words: List[dict]) -> List[ASRDataSeg]:
-        """
-        聚合词级时间戳为字幕块（SRT段落）：
-        1. 换行规则：每行最多 18 个字符，超过就换行；遇到句号也换行。
-        2. 标点清洗规则：文本块换行处理后，字幕中除了顿号、括号、数学符号和·，其他标点符号换为空格。
-        """
-        if not words:
-            return []
-
-        normalized_words = self._split_words_by_period_and_length(words)
-
-        segments = []
-        current_chunk: List[dict] = []
-
-        for w in normalized_words:
-            if not current_chunk:
-                current_chunk.append(w)
-                continue
-
-            last_word = current_chunk[-1]
-
-            candidate_chunk = current_chunk + [w]
-            candidate_text = self._format_word_sequence(candidate_chunk)
-            candidate_len = len(candidate_text)
-
-            should_break = False
-
-            # 规则 1：遇到句号换行（前一个词以句号结尾，换到下一行）
-            if self._is_period_ended(last_word["text"]):
-                should_break = True
-
-            # 规则 2：每行最多 18 个字符，超过就换行
-            elif candidate_len > self.max_chars_per_line:
-                should_break = True
-
-            if should_break:
-                seg_raw_text = self._format_word_sequence(current_chunk)
-                seg_text = self._clean_subtitle_punctuation(seg_raw_text)
-                seg_start = current_chunk[0]["start_ms"]
-                seg_end = current_chunk[-1]["end_ms"]
-                if seg_text:
-                    segments.append(ASRDataSeg(seg_text, seg_start, seg_end))
-                current_chunk = [w]
-            else:
-                current_chunk.append(w)
-
-        if current_chunk:
-            seg_raw_text = self._format_word_sequence(current_chunk)
-            seg_text = self._clean_subtitle_punctuation(seg_raw_text)
-            seg_start = current_chunk[0]["start_ms"]
-            seg_end = current_chunk[-1]["end_ms"]
-            if seg_text:
-                segments.append(ASRDataSeg(seg_text, seg_start, seg_end))
-
-        return segments
+        """聚合词级时间戳为字幕块（每行最多 18 字符、遇句号换行、标点清洗）"""
+        return aggregate_words_to_segments(words, max_chars_per_line=self.max_chars_per_line)
 
     def _make_segments(self, resp_data: dict) -> List[ASRDataSeg]:
         """将 API 结果转换为 ASRDataSeg 列表"""
